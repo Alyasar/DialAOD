@@ -1,0 +1,1167 @@
+name: Build Dial AOD
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Write app source code
+        run: |
+          mkdir -p src && cd src
+          cat > '.gitignore' <<'DIALAOD_EOF'
+          build/
+          .gradle/
+          *.iml
+          local.properties
+          .idea/
+          DIALAOD_EOF
+          cat > 'README.md' <<'DIALAOD_EOF'
+          # Dial AOD
+
+          A free always-on dial clock for Android (made for Galaxy S23 Ultra).
+          When the screen turns off, it shows a black page over the lock screen with
+          a turning minute dial, seconds dial, date and battery.
+
+          GitHub builds the APK automatically on every push (Actions tab → latest run),
+          and attaches `DialAOD.apk` to the newest Release.
+
+          Setup on the phone: open the app, tap every button under "Step 1",
+          turn off Samsung's own Always On Display, then switch on "Show clock when screen is off".
+          DIALAOD_EOF
+          mkdir -p 'app'
+          cat > 'app/build.gradle' <<'DIALAOD_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.dialaod.clock'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.dialaod.clock'
+                  minSdk 29
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              // Fixed key so new builds install over old ones without uninstalling
+              signingConfigs {
+                  debug {
+                      storeFile file('debug.keystore')
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+
+              buildTypes {
+                  debug {
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'DIALAOD_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:roundIcon="@drawable/ic_launcher"
+                  android:label="Dial AOD">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".AodActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleInstance"
+                      android:taskAffinity="com.dialaod.clock.aod"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density"
+                      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
+                  <service
+                      android:name=".AodService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Shows a custom always-on clock when the screen turns off" />
+                  </service>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/java/com/dialaod/clock'
+          cat > 'app/src/main/java/com/dialaod/clock/AodActivity.java' <<'DIALAOD_EOF'
+          package com.dialaod.clock;
+
+          import android.app.Activity;
+          import android.app.NotificationManager;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.GestureDetector;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowInsets;
+          import android.view.WindowInsetsController;
+          import android.view.WindowManager;
+
+          import java.lang.ref.WeakReference;
+
+          /** Full-screen black page shown over the lock screen when the screen turns off. */
+          public class AodActivity extends Activity implements SensorEventListener {
+
+              private static WeakReference<AodActivity> current = new WeakReference<>(null);
+
+              /** Called by the service when the phone is unlocked. */
+              static void closeIfOpen() {
+                  AodActivity a = current.get();
+                  if (a != null && !a.isFinishing()) a.finish();
+              }
+
+              private static boolean showing;
+
+              static boolean isShowing() { return showing; }
+
+              private DialClockView clock;
+              private SensorManager sensors;
+              private Sensor proximity;
+              private GestureDetector gestures;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Runnable autoOff = new Runnable() {
+                  @Override public void run() {
+                      Prefs.setSleeping(AodActivity.this, true);
+                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      finish();
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  current = new WeakReference<>(this);
+
+                  setShowWhenLocked(true);
+                  setTurnScreenOn(true);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                          | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+
+                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                  lp.screenBrightness = Prefs.brightness(this) / 100f;
+                  lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  getWindow().setAttributes(lp);
+
+                  clock = new DialClockView(this);
+                  setContentView(clock);
+
+                  gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+                      @Override public boolean onDown(MotionEvent e) { return true; }
+                      @Override public boolean onDoubleTap(MotionEvent e) {
+                          finish();          // back to the normal lock screen
+                          return true;
+                      }
+                  });
+                  clock.setOnTouchListener((v, ev) -> {
+                      gestures.onTouchEvent(ev);
+                      if (ev.getAction() == MotionEvent.ACTION_UP) v.performClick();
+                      return true;
+                  });
+
+                  sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
+                  if (sensors != null) proximity = sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+              }
+
+              private void hideSystemBars() {
+                  View decor = getWindow().getDecorView();
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      getWindow().setDecorFitsSystemWindows(false);
+                      WindowInsetsController ic = decor.getWindowInsetsController();
+                      if (ic != null) {
+                          ic.hide(WindowInsets.Type.systemBars());
+                          ic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                      }
+                  } else {
+                      decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              | View.SYSTEM_UI_FLAG_FULLSCREEN
+                              | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                              | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+                  }
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) hideSystemBars();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  showing = true;
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  if (nm != null) nm.cancel(AodService.ID_LAUNCH);
+
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                  lp.screenBrightness = Prefs.brightness(this) / 100f;
+                  getWindow().setAttributes(lp);
+
+                  clock.setUse24h(Prefs.use24h(this));
+                  clock.setSmooth(Prefs.smooth(this));
+                  clock.setHidden(false);
+                  clock.start();
+                  hideSystemBars();
+
+                  if (proximity != null) sensors.registerListener(this, proximity, SensorManager.SENSOR_DELAY_NORMAL);
+
+                  handler.removeCallbacks(autoOff);
+                  int hours = Prefs.autoOffHours(this);
+                  if (hours > 0) handler.postDelayed(autoOff, hours * 3600_000L);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  showing = false;
+                  clock.stop();
+                  handler.removeCallbacks(autoOff);
+                  if (sensors != null) sensors.unregisterListener(this);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  if (current.get() == this) current = new WeakReference<>(null);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  // Ignore back so a pocket press doesn't close the clock.
+              }
+
+              @Override
+              public void onSensorChanged(SensorEvent e) {
+                  if (e.sensor.getType() != Sensor.TYPE_PROXIMITY) return;
+                  boolean near = e.values[0] < Math.min(3f, e.sensor.getMaximumRange());
+                  clock.setHidden(near);
+                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                  lp.screenBrightness = near ? 0.01f : Prefs.brightness(this) / 100f;
+                  getWindow().setAttributes(lp);
+              }
+
+              @Override
+              public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/java/com/dialaod/clock'
+          cat > 'app/src/main/java/com/dialaod/clock/AodService.java' <<'DIALAOD_EOF'
+          package com.dialaod.clock;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioManager;
+          import android.os.BatteryManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+
+          /**
+           * Runs in the background, watches for the screen turning off and then
+           * opens the clock page over the lock screen.
+           */
+          public class AodService extends Service {
+
+              static final String CH_RUNNING = "running";
+              static final String CH_LAUNCH = "launch";
+              static final int ID_RUNNING = 1;
+              static final int ID_LAUNCH = 2;
+
+              private boolean registered;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      String action = intent.getAction();
+                      if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                          showClock();
+                      } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                          Prefs.setSleeping(AodService.this, false);
+                          NotificationManager nm = getSystemService(NotificationManager.class);
+                          if (nm != null) nm.cancel(ID_LAUNCH);
+                          AodActivity.closeIfOpen();
+                      }
+                  }
+              };
+
+              static void start(Context c) {
+                  Intent i = new Intent(c, AodService.class);
+                  c.startForegroundService(i);
+              }
+
+              static void stop(Context c) {
+                  c.stopService(new Intent(c, AodService.class));
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  createChannels();
+                  Notification n = runningNotification();
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(ID_RUNNING, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  } else {
+                      startForeground(ID_RUNNING, n);
+                  }
+
+                  IntentFilter f = new IntentFilter();
+                  f.addAction(Intent.ACTION_SCREEN_OFF);
+                  f.addAction(Intent.ACTION_USER_PRESENT);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(screenReceiver, f, Context.RECEIVER_EXPORTED);
+                  } else {
+                      registerReceiver(screenReceiver, f);
+                  }
+                  registered = true;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (registered) {
+                      try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
+                      registered = false;
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+
+              private void createChannels() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  if (nm == null) return;
+
+                  NotificationChannel running = new NotificationChannel(CH_RUNNING, "Clock is on",
+                          NotificationManager.IMPORTANCE_MIN);
+                  running.setShowBadge(false);
+                  nm.createNotificationChannel(running);
+
+                  NotificationChannel launch = new NotificationChannel(CH_LAUNCH, "Show clock",
+                          NotificationManager.IMPORTANCE_HIGH);
+                  launch.setSound(null, null);
+                  launch.enableVibration(false);
+                  launch.setShowBadge(false);
+                  launch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  nm.createNotificationChannel(launch);
+              }
+
+              private Notification runningNotification() {
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class),
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  return new Notification.Builder(this, CH_RUNNING)
+                          .setSmallIcon(R.drawable.ic_stat)
+                          .setContentTitle("Dial AOD is on")
+                          .setContentText("The clock shows when the screen turns off")
+                          .setContentIntent(open)
+                          .setOngoing(true)
+                          .build();
+              }
+
+              private boolean isCharging() {
+                  BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+                  return bm != null && bm.isCharging();
+              }
+
+              private boolean inCall() {
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  if (am == null) return false;
+                  int mode = am.getMode();
+                  return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+                          || mode == AudioManager.MODE_RINGTONE;
+              }
+
+              private void showClock() {
+                  if (Prefs.sleeping(this)) return;
+                  if (Prefs.onlyCharging(this) && !isCharging()) return;
+                  if (inCall()) return;
+
+                  Intent page = new Intent(this, AodActivity.class)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+
+                  // Way 1: open directly (allowed when "Display over other apps" is granted).
+                  try {
+                      startActivity(page);
+                  } catch (Exception ignored) {}
+
+                  // Way 2: if the page did not open, use a full-screen notification,
+                  // the same way alarm apps appear on the lock screen.
+                  handler.postDelayed(() -> {
+                      if (!AodActivity.isShowing()) postLaunchNotification(page);
+                  }, 700);
+              }
+
+              private void postLaunchNotification(Intent page) {
+                  try {
+                      PendingIntent pi = PendingIntent.getActivity(this, 1, page,
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      Notification n = new Notification.Builder(this, CH_LAUNCH)
+                              .setSmallIcon(R.drawable.ic_stat)
+                              .setContentTitle("Dial clock")
+                              .setContentText("Tap to show the clock")
+                              .setCategory(Notification.CATEGORY_ALARM)
+                              .setFullScreenIntent(pi, true)
+                              .setContentIntent(pi)
+                              .setAutoCancel(true)
+                              .setTimeoutAfter(15_000)
+                              .build();
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.notify(ID_LAUNCH, n);
+                  } catch (Exception ignored) {}
+              }
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/java/com/dialaod/clock'
+          cat > 'app/src/main/java/com/dialaod/clock/BootReceiver.java' <<'DIALAOD_EOF'
+          package com.dialaod.clock;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          /** Starts the clock service again after a restart or an app update. */
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (!Prefs.enabled(context)) return;
+                  try {
+                      AodService.start(context);
+                  } catch (Exception ignored) {
+                      // Some phones block this; opening the app once starts it again.
+                  }
+              }
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/java/com/dialaod/clock'
+          cat > 'app/src/main/java/com/dialaod/clock/DialClockView.java' <<'DIALAOD_EOF'
+          package com.dialaod.clock;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.LinearGradient;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.Typeface;
+          import android.os.BatteryManager;
+          import android.view.View;
+
+          import java.util.Calendar;
+          import java.util.Random;
+
+          /**
+           * The dial clock: big hour on the left, a minute dial (inner ring) and a
+           * seconds dial (outer ring) turning past a pill-shaped marker, date on the right.
+           * All sizes are in "design units" from a 1200 px wide screen and scaled.
+           */
+          public class DialClockView extends View {
+
+              private static final String[] DAYS = {"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"};
+              private static final String[] MONTHS = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+
+              // label radius, tick start, tick end
+              private static final float[] INNER = {345f, 420f, 442f};
+              private static final float[] OUTER = {505f, 548f, 566f};
+
+              private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint tick = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint pillFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint pillStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint minuteP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint hourP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint dateP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint dayP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint batP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint batIcon = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final RectF rect = new RectF();
+              private final Random random = new Random();
+
+              private boolean running;
+              private boolean hidden;
+              private boolean use24h;
+              private boolean smooth = true;
+
+              private float minVal = -1f;
+              private float shiftX, shiftY;
+              private int lastShiftMin = -1;
+              private int lastHourShaderSize = -1;
+              private int batteryPct = -1;
+              private boolean charging;
+              private int lastBatteryMin = -1;
+
+              private final Runnable ticker = new Runnable() {
+                  @Override public void run() {
+                      if (!running) return;
+                      invalidate();
+                      long delay = smooth ? 42 : 1000 - (System.currentTimeMillis() % 1000) + 5;
+                      postDelayed(this, delay);
+                  }
+              };
+
+              public DialClockView(Context context) {
+                  super(context);
+                  setBackgroundColor(Color.BLACK);
+
+                  Typeface regular = Typeface.create("sans-serif", Typeface.NORMAL);
+                  Typeface light = Typeface.create("sans-serif-light", Typeface.NORMAL);
+                  Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+
+                  label.setTypeface(regular);
+                  label.setTextAlign(Paint.Align.CENTER);
+
+                  tick.setStyle(Paint.Style.STROKE);
+                  tick.setStrokeCap(Paint.Cap.ROUND);
+
+                  pillFill.setColor(Color.BLACK);
+                  pillFill.setStyle(Paint.Style.FILL);
+                  pillStroke.setColor(Color.WHITE);
+                  pillStroke.setStyle(Paint.Style.STROKE);
+
+                  minuteP.setTypeface(regular);
+                  minuteP.setColor(Color.WHITE);
+                  minuteP.setTextAlign(Paint.Align.LEFT);
+
+                  hourP.setTypeface(regular);
+                  hourP.setTextAlign(Paint.Align.LEFT);
+
+                  dateP.setTypeface(medium);
+                  dateP.setColor(0xFFD8D8D8);
+                  dateP.setTextAlign(Paint.Align.CENTER);
+                  dateP.setLetterSpacing(0.28f);
+                  dateP.setFakeBoldText(true);
+
+                  dayP.setTypeface(medium);
+                  dayP.setColor(Color.WHITE);
+                  dayP.setTextAlign(Paint.Align.CENTER);
+                  dayP.setLetterSpacing(0.28f);
+                  dayP.setFakeBoldText(true);
+
+                  batP.setTypeface(light);
+                  batP.setColor(0xFF9A9A9A);
+                  batP.setTextAlign(Paint.Align.LEFT);
+                  batIcon.setColor(0xFF8A8A8A);
+              }
+
+              public void setUse24h(boolean v) { use24h = v; invalidate(); }
+              public void setSmooth(boolean v) { smooth = v; }
+
+              /** Hidden = draw pure black (phone in pocket / face down). */
+              public void setHidden(boolean v) {
+                  if (hidden != v) { hidden = v; invalidate(); }
+              }
+
+              public void start() {
+                  if (running) return;
+                  running = true;
+                  lastBatteryMin = -1;
+                  post(ticker);
+              }
+
+              public void stop() {
+                  running = false;
+                  removeCallbacks(ticker);
+              }
+
+              private static String pad(int n) { return n < 10 ? "0" + n : String.valueOf(n); }
+
+              private void readBattery() {
+                  try {
+                      BatteryManager bm = (BatteryManager) getContext().getSystemService(Context.BATTERY_SERVICE);
+                      if (bm != null) {
+                          batteryPct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                          charging = bm.isCharging();
+                      }
+                  } catch (Exception ignored) {
+                      batteryPct = -1;
+                  }
+              }
+
+              /** Vertical offset so text is centred on y instead of sitting on it. */
+              private static float centerOffset(Paint p) {
+                  Paint.FontMetrics fm = p.getFontMetrics();
+                  return -(fm.ascent + fm.descent) / 2f;
+              }
+
+              private void ring(Canvas c, float cx, float cy, float s, float v, float[] o, boolean labels) {
+                  float labelOff = labels ? centerOffset(label) : 0f;
+                  for (int i = 0; i < 60; i++) {
+                      float d = ((i - v) % 60f + 90f) % 60f - 30f;   // -30..30, 0 = at the marker
+                      double a = Math.toRadians(d * 6f);
+                      float cos = (float) Math.cos(a), sin = (float) Math.sin(a);
+                      if (cos < -0.2f) continue;
+                      float fade = 0.22f + 0.78f * (float) Math.pow(Math.max(0f, cos), 1.5);
+                      boolean major = i % 5 == 0;
+                      if (labels) {
+                          if (!major) continue;
+                          float x = cx + o[0] * s * cos, y = cy - o[0] * s * sin;
+                          label.setColor(Color.argb((int) (255 * fade), 150, 150, 150));
+                          c.drawText(pad(i), x, y + labelOff, label);
+                      } else {
+                          float r1 = (major ? o[1] - 8 : o[1]) * s, r2 = (major ? o[2] + 8 : o[2]) * s;
+                          float alpha = fade * (major ? 1f : 0.75f);
+                          tick.setColor(Color.argb((int) (255 * alpha), 140, 140, 140));
+                          tick.setStrokeWidth((major ? 2.6f : 2f) * s);
+                          c.drawLine(cx + r1 * cos, cy - r1 * sin, cx + r2 * cos, cy - r2 * sin, tick);
+                      }
+                  }
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  c.drawColor(Color.BLACK);
+                  if (hidden) return;
+
+                  float W = getWidth(), H = getHeight();
+                  if (W <= 0 || H <= 0) return;
+
+                  Calendar cal = Calendar.getInstance();
+                  int h = cal.get(Calendar.HOUR_OF_DAY), m = cal.get(Calendar.MINUTE);
+                  float sec = cal.get(Calendar.SECOND) + (smooth ? cal.get(Calendar.MILLISECOND) / 1000f : 0f);
+
+                  float target = h * 60 + m;
+                  if (minVal < 0 || Math.abs(target - minVal) > 30 || !smooth) minVal = target;
+                  minVal += (target - minVal) * 0.14f;
+                  if (Math.abs(target - minVal) < 0.001f) minVal = target;
+
+                  if (m != lastShiftMin) {             // small drift each minute against burn-in
+                      lastShiftMin = m;
+                      shiftX = (random.nextFloat() * 2 - 1) * 6;
+                      shiftY = (random.nextFloat() * 2 - 1) * 10;
+                  }
+                  if (m != lastBatteryMin) {
+                      lastBatteryMin = m;
+                      readBattery();
+                  }
+
+                  c.save();
+                  c.translate(shiftX, shiftY);
+
+                  float s = Math.min(W, H * 0.8f) / 1200f;
+                  float cy = H * 0.46f, cx = -20f * s;
+                  float minuteRing = minVal % 60f;
+
+                  // 1. dial numbers (the pill will cover the ones underneath it)
+                  label.setTextSize(40f * s);
+                  ring(c, cx, cy, s, minuteRing, INNER, true);
+                  ring(c, cx, cy, s, sec, OUTER, true);
+
+                  // 2. pill background
+                  float ph = 145f * s;
+                  rect.set(272f * s, cy - ph / 2f, 566f * s, cy + ph / 2f);
+                  c.drawRoundRect(rect, ph / 2f, ph / 2f, pillFill);
+
+                  // 3. ticks, drawn over the pill
+                  ring(c, cx, cy, s, minuteRing, INNER, false);
+                  ring(c, cx, cy, s, sec, OUTER, false);
+
+                  // 4. pill outline and current minute
+                  pillStroke.setStrokeWidth(3f * s);
+                  c.drawRoundRect(rect, ph / 2f, ph / 2f, pillStroke);
+                  minuteP.setTextSize(84f * s);
+                  c.drawText(pad(m), 308f * s, cy + centerOffset(minuteP), minuteP);
+
+                  // 5. hour
+                  int hh = use24h ? h : (h % 12 == 0 ? 12 : h % 12);
+                  hourP.setTextSize(214f * s);
+                  int shaderKey = (int) (s * 1000);
+                  if (shaderKey != lastHourShaderSize) {
+                      lastHourShaderSize = shaderKey;
+                      hourP.setShader(new LinearGradient(14f * s, 0, 240f * s, 0,
+                              new int[]{0xFF9A9A9A, Color.WHITE, Color.WHITE},
+                              new float[]{0f, 0.18f, 1f}, Shader.TileMode.CLAMP));
+                  }
+                  c.drawText(pad(hh), 14f * s, cy + centerOffset(hourP), hourP);
+
+                  // 6. date and weekday
+                  float dx = (600f * s + W) / 2f;
+                  dateP.setTextSize(32f * s);
+                  c.drawText(pad(cal.get(Calendar.DAY_OF_MONTH)) + " " + MONTHS[cal.get(Calendar.MONTH)] + " "
+                          + cal.get(Calendar.YEAR), dx, cy - 36f * s + centerOffset(dateP), dateP);
+                  dayP.setTextSize(36f * s);
+                  c.drawText(DAYS[cal.get(Calendar.DAY_OF_WEEK) - 1], dx, cy + 34f * s + centerOffset(dayP), dayP);
+
+                  // 7. battery
+                  if (batteryPct >= 0) {
+                      float by = H * 0.79f, bx = W / 2f;
+                      float bs = Math.max(s, 0.55f);
+                      rect.set(bx - 62f * bs, by - 26f * bs, bx - 38f * bs, by + 20f * bs);
+                      batIcon.setColor(0xFF8A8A8A);
+                      c.drawRoundRect(rect, 4f * bs, 4f * bs, batIcon);
+                      c.drawRect(bx - 54f * bs, by - 31f * bs, bx - 46f * bs, by - 25f * bs, batIcon);
+                      if (charging) {
+                          batIcon.setColor(Color.BLACK);
+                          android.graphics.Path bolt = new android.graphics.Path();
+                          bolt.moveTo(bx - 48f * bs, by - 18f * bs);
+                          bolt.lineTo(bx - 56f * bs, by + 1f * bs);
+                          bolt.lineTo(bx - 50f * bs, by + 1f * bs);
+                          bolt.lineTo(bx - 52f * bs, by + 13f * bs);
+                          bolt.lineTo(bx - 44f * bs, by - 5f * bs);
+                          bolt.lineTo(bx - 50f * bs, by - 5f * bs);
+                          bolt.close();
+                          c.drawPath(bolt, batIcon);
+                      }
+                      batP.setTextSize(38f * bs);
+                      c.drawText(batteryPct + "%", bx - 24f * bs, by - 3f * bs + centerOffset(batP), batP);
+                  }
+
+                  c.restore();
+              }
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/java/com/dialaod/clock'
+          cat > 'app/src/main/java/com/dialaod/clock/MainActivity.java' <<'DIALAOD_EOF'
+          package com.dialaod.clock;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.NotificationManager;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.CompoundButton;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.Switch;
+          import android.widget.TextView;
+
+          /** Settings screen: permissions, on/off switch and clock options. */
+          public class MainActivity extends Activity {
+
+              private Button btnNotif, btnFullScreen, btnOverlay, btnBattery;
+              private Switch swEnabled;
+              private LinearLayout root;
+
+              private int dp(float v) {
+                  return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().setStatusBarColor(Color.BLACK);
+                  getWindow().setNavigationBarColor(Color.BLACK);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.BLACK);
+                  scroll.setFitsSystemWindows(true);
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(20), dp(28), dp(20), dp(40));
+                  scroll.addView(root);
+                  setContentView(scroll);
+
+                  TextView title = text("Dial AOD", 30, Color.WHITE);
+                  title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+                  root.addView(title);
+                  root.addView(text("Shows the dial clock when your screen turns off.", 15, 0xFF9A9A9A));
+
+                  section("Step 1: Allow these");
+                  btnNotif = action("Allow notifications", v -> {
+                      if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  });
+                  btnFullScreen = action("Allow full-screen notifications", v -> {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          open(new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                  Uri.parse("package:" + getPackageName())));
+                      }
+                  });
+                  btnOverlay = action("Allow display over other apps", v ->
+                          open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName()))));
+                  btnBattery = action("Stop battery optimisation for this app", v ->
+                          open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                  Uri.parse("package:" + getPackageName()))));
+                  root.addView(text("Also turn off Samsung's own Always On Display: Settings → Lock screen and AOD → Always On Display → Off.",
+                          13, 0xFF8A8A8A));
+
+                  section("Step 2: Turn it on");
+                  swEnabled = toggle("Show clock when screen is off", Prefs.enabled(this), (b, on) -> {
+                      Prefs.setEnabled(this, on);
+                      if (on) AodService.start(this); else AodService.stop(this);
+                  });
+                  action("Preview the clock", v -> startActivity(new Intent(this, AodActivity.class)));
+                  root.addView(text("On the clock: double-tap to go to the lock screen. Unlocking closes it too.", 13, 0xFF8A8A8A));
+
+                  section("Options");
+                  toggle("24-hour time", Prefs.use24h(this), (b, on) -> Prefs.setUse24h(this, on));
+                  toggle("Smooth seconds dial (uses a bit more battery)", Prefs.smooth(this), (b, on) -> Prefs.setSmooth(this, on));
+                  toggle("Only while charging", Prefs.onlyCharging(this), (b, on) -> Prefs.setOnlyCharging(this, on));
+
+                  final TextView brightLabel = text("", 15, Color.WHITE);
+                  root.addView(brightLabel);
+                  slider(1, 40, Prefs.brightness(this), v -> {
+                      Prefs.setBrightness(this, v);
+                      brightLabel.setText("Brightness: " + v + "%");
+                  });
+                  brightLabel.setText("Brightness: " + Prefs.brightness(this) + "%");
+
+                  final TextView offLabel = text("", 15, Color.WHITE);
+                  root.addView(offLabel);
+                  slider(0, 12, Prefs.autoOffHours(this), v -> {
+                      Prefs.setAutoOffHours(this, v);
+                      offLabel.setText(offText(v));
+                  });
+                  offLabel.setText(offText(Prefs.autoOffHours(this)));
+                  root.addView(text("After this time the screen goes fully off. Unlock the phone to start the clock again.",
+                          13, 0xFF8A8A8A));
+              }
+
+              private static String offText(int h) {
+                  return h == 0 ? "Turn off after: never" : "Turn off after: " + h + (h == 1 ? " hour" : " hours");
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+                  if (Prefs.enabled(this)) AodService.start(this);
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  refresh();
+              }
+
+              private void refresh() {
+                  boolean notif = Build.VERSION.SDK_INT < 33
+                          || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+                  boolean fullScreen = true;
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      fullScreen = nm != null && nm.canUseFullScreenIntent();
+                  }
+                  boolean overlay = Settings.canDrawOverlays(this);
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  boolean battery = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+
+                  mark(btnNotif, "Allow notifications", notif);
+                  mark(btnFullScreen, "Allow full-screen notifications", fullScreen);
+                  mark(btnOverlay, "Allow display over other apps", overlay);
+                  mark(btnBattery, "Stop battery optimisation for this app", battery);
+              }
+
+              private void mark(Button b, String label, boolean done) {
+                  b.setText(done ? "✓  " + label : label);
+                  b.setEnabled(!done);
+                  b.setAlpha(done ? 0.55f : 1f);
+              }
+
+              private void open(Intent i) {
+                  try {
+                      startActivity(i);
+                  } catch (Exception e) {
+                      try {
+                          startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                  Uri.parse("package:" + getPackageName())));
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              // ---- tiny UI helpers ----
+
+              private TextView text(String s, float sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+                  t.setTextColor(color);
+                  t.setPadding(0, dp(6), 0, dp(6));
+                  return t;
+              }
+
+              private void section(String s) {
+                  TextView t = text(s, 18, Color.WHITE);
+                  t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  t.setPadding(0, dp(26), 0, dp(8));
+                  root.addView(t);
+              }
+
+              private Button action(String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+                  b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                  b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                  b.setPadding(dp(18), 0, dp(18), 0);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(0xFF1A1A1E);
+                  bg.setCornerRadius(dp(28));
+                  b.setBackground(bg);
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+                  lp.topMargin = dp(8);
+                  root.addView(b, lp);
+                  return b;
+              }
+
+              private Switch toggle(String label, boolean value, CompoundButton.OnCheckedChangeListener l) {
+                  Switch s = new Switch(this);
+                  s.setText(label);
+                  s.setTextColor(Color.WHITE);
+                  s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                  s.setChecked(value);
+                  s.setPadding(0, dp(12), 0, dp(12));
+                  s.setOnCheckedChangeListener(l);
+                  root.addView(s, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return s;
+              }
+
+              private interface IntListener { void onValue(int v); }
+
+              private void slider(int min, int max, int value, IntListener l) {
+                  SeekBar sb = new SeekBar(this);
+                  sb.setMax(max - min);
+                  sb.setProgress(value - min);
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int p, boolean user) { l.onValue(p + min); }
+                      @Override public void onStartTrackingTouch(SeekBar s) {}
+                      @Override public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  sb.setPadding(dp(8), dp(10), dp(8), dp(10));
+                  root.addView(sb);
+              }
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/java/com/dialaod/clock'
+          cat > 'app/src/main/java/com/dialaod/clock/Prefs.java' <<'DIALAOD_EOF'
+          package com.dialaod.clock;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          /** Small wrapper around the app's saved settings. */
+          final class Prefs {
+              private Prefs() {}
+
+              private static SharedPreferences sp(Context c) {
+                  return c.getApplicationContext().getSharedPreferences("dial_aod", Context.MODE_PRIVATE);
+              }
+
+              static boolean enabled(Context c) { return sp(c).getBoolean("enabled", false); }
+              static void setEnabled(Context c, boolean v) { sp(c).edit().putBoolean("enabled", v).apply(); }
+
+              static boolean onlyCharging(Context c) { return sp(c).getBoolean("only_charging", false); }
+              static void setOnlyCharging(Context c, boolean v) { sp(c).edit().putBoolean("only_charging", v).apply(); }
+
+              static boolean use24h(Context c) { return sp(c).getBoolean("use_24h", false); }
+              static void setUse24h(Context c, boolean v) { sp(c).edit().putBoolean("use_24h", v).apply(); }
+
+              /** Smooth seconds dial (about 24 fps) vs. one step per second (saves battery). */
+              static boolean smooth(Context c) { return sp(c).getBoolean("smooth", true); }
+              static void setSmooth(Context c, boolean v) { sp(c).edit().putBoolean("smooth", v).apply(); }
+
+              /** Screen brightness while the clock shows, 1..40 (percent). */
+              static int brightness(Context c) { return sp(c).getInt("brightness", 8); }
+              static void setBrightness(Context c, int v) { sp(c).edit().putInt("brightness", v).apply(); }
+
+              /** Hours before the clock goes to sleep, 0 = never. */
+              static int autoOffHours(Context c) { return sp(c).getInt("auto_off_hours", 0); }
+              static void setAutoOffHours(Context c, int v) { sp(c).edit().putInt("auto_off_hours", v).apply(); }
+
+              /** Set after auto-off; cleared when the phone is unlocked. */
+              static boolean sleeping(Context c) { return sp(c).getBoolean("sleeping", false); }
+              static void setSleeping(Context c, boolean v) { sp(c).edit().putBoolean("sleeping", v).apply(); }
+          }
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'DIALAOD_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp"
+              android:height="48dp"
+              android:viewportWidth="48"
+              android:viewportHeight="48">
+              <path android:fillColor="#000000"
+                  android:pathData="M24,0a24,24 0,1 1,0 48a24,24 0,1 1,0 -48z" />
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="1.6"
+                  android:fillColor="#00000000"
+                  android:pathData="M19,19.5h12a4.5,4.5 0,0 1,0 9h-12a4.5,4.5 0,0 1,0 -9z" />
+              <path android:strokeColor="#8A8A8A" android:strokeWidth="1.2"
+                  android:pathData="M30,10.5l1.4,-2.2M33.6,13.2l2,-1.6M36,17l2.3,-0.9M36.8,24h2.6M36,31l2.3,0.9M33.6,34.8l2,1.6M30,37.5l1.4,2.2" />
+              <path android:fillColor="#FFFFFF"
+                  android:pathData="M9,18h3.2v12h-3.2zM13.5,18h3.2v12h-3.2z" />
+          </vector>
+          DIALAOD_EOF
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_stat.xml' <<'DIALAOD_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="2"
+                  android:fillColor="#00000000"
+                  android:pathData="M8,8h8a4,4 0,0 1,0 8h-8a4,4 0,0 1,0 -8z" />
+              <path android:fillColor="#FFFFFF"
+                  android:pathData="M10,11h3v2h-3z" />
+          </vector>
+          DIALAOD_EOF
+          cat > 'build.gradle' <<'DIALAOD_EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          DIALAOD_EOF
+          cat > 'gradle.properties' <<'DIALAOD_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          DIALAOD_EOF
+          cat > 'settings.gradle' <<'DIALAOD_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DialAOD"
+          include ':app'
+          DIALAOD_EOF
+
+      - name: Signing key (made once and saved, so updates install over the old app)
+        run: |
+          if [ ! -f keystore/debug.keystore ]; then
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Dial AOD,C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keystore/debug.keystore
+            git commit -m "Save signing key"
+            git push
+          fi
+          cp keystore/debug.keystore src/app/debug.keystore
+
+      - name: Build APK
+        working-directory: src
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp src/app/build/outputs/apk/debug/app-debug.apk DialAOD.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DialAOD
+          path: DialAOD.apk
+
+      - name: Publish download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Dial AOD build ${{ github.run_number }}
+          files: DialAOD.apk
+          make_latest: true
