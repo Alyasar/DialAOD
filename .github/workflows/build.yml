@@ -61,8 +61,8 @@ jobs:
                   applicationId 'com.dialaod.clock'
                   minSdk 29
                   targetSdk 35
-                  versionCode 2
-                  versionName '1.1'
+                  versionCode 3
+                  versionName '1.2'
               }
 
               // Fixed key so new builds install over old ones without uninstalling
@@ -248,7 +248,7 @@ jobs:
 
                       @Override public boolean onSingleTapUp(MotionEvent e) {
                           if (mode == MODE_AOD && Prefs.lockMode(AodActivity.this)) {
-                              setMode(MODE_LOCK);          // tap to wake
+                              close();                      // tap to wake: Samsung's lock screen with fingerprint
                               return true;
                           }
                           return false;
@@ -334,10 +334,13 @@ jobs:
                       lp.screenBrightness = Prefs.brightness(this) / 100f;
                   }
                   getWindow().setAttributes(lp);
-                  clock.setLockMode(lock);
-
+                  clock.setLockMode(false);
                   handler.removeCallbacks(backToAod);
-                  if (lock) handler.postDelayed(backToAod, LOCK_TIMEOUT_MS);
+                  if (lock) {
+                      // Woken by the power button: the screen is now on, so step aside and let the
+                      // phone's own lock screen (fingerprint icon, notifications) show.
+                      handler.postDelayed(this::close, 400);
+                  }
               }
 
               private void restartLockTimer() {
@@ -1070,10 +1073,9 @@ jobs:
                       if (on) AodService.start(this); else AodService.stop(this);
                   });
                   action("Preview the clock", v -> startActivity(new Intent(this, AodActivity.class)));
-                  toggle("Lock screen mode", Prefs.lockMode(this), (b, on) -> Prefs.setLockMode(this, on));
-                  root.addView(text("Lock screen mode: tap the dim clock or press power to wake it to full brightness. "
-                          + "Swipe up or use your fingerprint to unlock. It dims again after a few seconds.\n"
-                          + "With it off: double-tap the clock to go to Samsung's lock screen.", 13, 0xFF8A8A8A));
+                  toggle("Tap or power button opens lock screen", Prefs.lockMode(this), (b, on) -> Prefs.setLockMode(this, on));
+                  root.addView(text("On: tap the clock or press power to go to your normal lock screen, where the fingerprint "
+                          + "and face unlock work. Off: double-tap the clock instead.", 13, 0xFF8A8A8A));
 
                   section("Options");
                   toggle("24-hour time", Prefs.use24h(this), (b, on) -> Prefs.setUse24h(this, on));
