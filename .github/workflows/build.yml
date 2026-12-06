@@ -32,6 +32,7 @@ jobs:
           *.iml
           local.properties
           .idea/
+          app/debug.keystore
           DIALAOD_EOF
           cat > 'README.md' <<'DIALAOD_EOF'
           # Dial AOD
@@ -60,8 +61,8 @@ jobs:
                   applicationId 'com.dialaod.clock'
                   minSdk 29
                   targetSdk 35
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
 
               // Fixed key so new builds install over old ones without uninstalling
@@ -154,7 +155,9 @@ jobs:
           package com.dialaod.clock;
 
           import android.app.Activity;
+          import android.app.KeyguardManager;
           import android.app.NotificationManager;
+          import android.content.Intent;
           import android.hardware.Sensor;
           import android.hardware.SensorEvent;
           import android.hardware.SensorEventListener;
@@ -172,34 +175,53 @@ jobs:
 
           import java.lang.ref.WeakReference;
 
-          /** Full-screen black page shown over the lock screen when the screen turns off. */
+          /**
+           * Full-screen page shown over the lock screen.
+           * Two modes:
+           *  - AOD: dim, shown when the screen turns off.
+           *  - LOCK: normal brightness, shown when you wake the phone (tap, or power button
+           *    while the AOD is showing). Swipe up or use your fingerprint to unlock.
+           */
           public class AodActivity extends Activity implements SensorEventListener {
 
+              static final String EXTRA_MODE = "mode";
+              static final int MODE_NONE = 0, MODE_AOD = 1, MODE_LOCK = 2;
+
+              /** How long the bright lock-screen page stays before dimming back to AOD. */
+              private static final long LOCK_TIMEOUT_MS = 12_000;
+
               private static WeakReference<AodActivity> current = new WeakReference<>(null);
+              private static boolean showing;
+              private static int lastMode = MODE_NONE;
+
+              static boolean isShowing() { return showing; }
+
+              /** The mode the page was last in; MODE_NONE once it has been closed. */
+              static int lastMode() { return lastMode; }
 
               /** Called by the service when the phone is unlocked. */
               static void closeIfOpen() {
                   AodActivity a = current.get();
-                  if (a != null && !a.isFinishing()) a.finish();
+                  if (a != null && !a.isFinishing()) a.close();
               }
-
-              private static boolean showing;
-
-              static boolean isShowing() { return showing; }
 
               private DialClockView clock;
               private SensorManager sensors;
               private Sensor proximity;
               private GestureDetector gestures;
+              private boolean near;
+              private int mode = MODE_AOD;
               private final Handler handler = new Handler(Looper.getMainLooper());
 
               private final Runnable autoOff = new Runnable() {
                   @Override public void run() {
                       Prefs.setSleeping(AodActivity.this, true);
                       getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                      finish();
+                      close();
                   }
               };
+
+              private final Runnable backToAod = () -> setMode(MODE_AOD);
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -212,7 +234,6 @@ jobs:
                           | WindowManager.LayoutParams.FLAG_FULLSCREEN);
 
                   WindowManager.LayoutParams lp = getWindow().getAttributes();
-                  lp.screenBrightness = Prefs.brightness(this) / 100f;
                   lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
                   getWindow().setAttributes(lp);
 
@@ -220,10 +241,35 @@ jobs:
                   setContentView(clock);
 
                   gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-                      @Override public boolean onDown(MotionEvent e) { return true; }
-                      @Override public boolean onDoubleTap(MotionEvent e) {
-                          finish();          // back to the normal lock screen
+                      @Override public boolean onDown(MotionEvent e) {
+                          if (mode == MODE_LOCK) restartLockTimer();
                           return true;
+                      }
+
+                      @Override public boolean onSingleTapUp(MotionEvent e) {
+                          if (mode == MODE_AOD && Prefs.lockMode(AodActivity.this)) {
+                              setMode(MODE_LOCK);          // tap to wake
+                              return true;
+                          }
+                          return false;
+                      }
+
+                      @Override public boolean onDoubleTap(MotionEvent e) {
+                          if (!Prefs.lockMode(AodActivity.this)) {
+                              close();                      // old behaviour: back to the normal lock screen
+                              return true;
+                          }
+                          return false;
+                      }
+
+                      @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                          if (e1 == null || mode != MODE_LOCK) return false;
+                          float dy = e2.getY() - e1.getY();
+                          if (dy < -clock.getHeight() * 0.12f && Math.abs(vy) > 600) {
+                              unlock();
+                              return true;
+                          }
+                          return false;
                       }
                   });
                   clock.setOnTouchListener((v, ev) -> {
@@ -234,6 +280,69 @@ jobs:
 
                   sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
                   if (sensors != null) proximity = sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+
+                  mode = modeFrom(getIntent());
+              }
+
+              private int modeFrom(Intent i) {
+                  int m = i == null ? MODE_AOD : i.getIntExtra(EXTRA_MODE, MODE_AOD);
+                  if (m == MODE_LOCK && !Prefs.lockMode(this)) m = MODE_AOD;
+                  return m == MODE_LOCK ? MODE_LOCK : MODE_AOD;
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  mode = modeFrom(intent);
+                  // onResume follows and applies the mode
+              }
+
+              /** Swipe up: ask Android to show the PIN / fingerprint screen, then close. */
+              private void unlock() {
+                  KeyguardManager km = getSystemService(KeyguardManager.class);
+                  if (km == null || !km.isKeyguardLocked()) {
+                      close();
+                      return;
+                  }
+                  km.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                      @Override public void onDismissSucceeded() { close(); }
+                      @Override public void onDismissError() { close(); }
+                      @Override public void onDismissCancelled() { restartLockTimer(); }
+                  });
+              }
+
+              private void close() {
+                  lastMode = MODE_NONE;
+                  finish();
+              }
+
+              private void setMode(int m) {
+                  mode = m;
+                  applyMode();
+              }
+
+              private void applyMode() {
+                  boolean lock = mode == MODE_LOCK;
+                  lastMode = mode;
+                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                  if (near) {
+                      lp.screenBrightness = 0.01f;
+                  } else if (lock) {
+                      lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;   // normal brightness
+                  } else {
+                      lp.screenBrightness = Prefs.brightness(this) / 100f;
+                  }
+                  getWindow().setAttributes(lp);
+                  clock.setLockMode(lock);
+
+                  handler.removeCallbacks(backToAod);
+                  if (lock) handler.postDelayed(backToAod, LOCK_TIMEOUT_MS);
+              }
+
+              private void restartLockTimer() {
+                  handler.removeCallbacks(backToAod);
+                  handler.postDelayed(backToAod, LOCK_TIMEOUT_MS);
               }
 
               private void hideSystemBars() {
@@ -265,17 +374,18 @@ jobs:
               protected void onResume() {
                   super.onResume();
                   showing = true;
+                  lastMode = mode;
                   NotificationManager nm = getSystemService(NotificationManager.class);
                   if (nm != null) nm.cancel(AodService.ID_LAUNCH);
 
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  WindowManager.LayoutParams lp = getWindow().getAttributes();
-                  lp.screenBrightness = Prefs.brightness(this) / 100f;
-                  getWindow().setAttributes(lp);
 
                   clock.setUse24h(Prefs.use24h(this));
                   clock.setSmooth(Prefs.smooth(this));
+                  clock.setShowAlarm(Prefs.showAlarm(this));
+                  near = false;
                   clock.setHidden(false);
+                  applyMode();
                   clock.start();
                   hideSystemBars();
 
@@ -292,13 +402,17 @@ jobs:
                   showing = false;
                   clock.stop();
                   handler.removeCallbacks(autoOff);
+                  handler.removeCallbacks(backToAod);
                   if (sensors != null) sensors.unregisterListener(this);
               }
 
               @Override
               protected void onDestroy() {
                   super.onDestroy();
-                  if (current.get() == this) current = new WeakReference<>(null);
+                  if (current.get() == this) {
+                      current = new WeakReference<>(null);
+                      lastMode = MODE_NONE;
+                  }
               }
 
               @Override
@@ -309,11 +423,12 @@ jobs:
               @Override
               public void onSensorChanged(SensorEvent e) {
                   if (e.sensor.getType() != Sensor.TYPE_PROXIMITY) return;
-                  boolean near = e.values[0] < Math.min(3f, e.sensor.getMaximumRange());
+                  boolean isNear = e.values[0] < Math.min(3f, e.sensor.getMaximumRange());
+                  if (isNear == near) return;
+                  near = isNear;
                   clock.setHidden(near);
-                  WindowManager.LayoutParams lp = getWindow().getAttributes();
-                  lp.screenBrightness = near ? 0.01f : Prefs.brightness(this) / 100f;
-                  getWindow().setAttributes(lp);
+                  if (near) mode = MODE_AOD;     // in a pocket: drop back to the dim clock
+                  applyMode();
               }
 
               @Override
@@ -467,8 +582,13 @@ jobs:
                   if (Prefs.onlyCharging(this) && !isCharging()) return;
                   if (inCall()) return;
 
+                  // Power button pressed while the dim clock was showing = "wake up": show the bright lock page.
+                  int mode = Prefs.lockMode(this) && AodActivity.lastMode() == AodActivity.MODE_AOD
+                          ? AodActivity.MODE_LOCK : AodActivity.MODE_AOD;
+
                   Intent page = new Intent(this, AodActivity.class)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                          .putExtra(AodActivity.EXTRA_MODE, mode);
 
                   // Way 1: open directly (allowed when "Display over other apps" is granted).
                   try {
@@ -535,6 +655,7 @@ jobs:
           import android.graphics.RectF;
           import android.graphics.Shader;
           import android.graphics.Typeface;
+          import android.app.AlarmManager;
           import android.os.BatteryManager;
           import android.view.View;
 
@@ -580,6 +701,11 @@ jobs:
               private int batteryPct = -1;
               private boolean charging;
               private int lastBatteryMin = -1;
+              private boolean lockMode;
+              private boolean showAlarm = true;
+              private String alarmText;
+              private final Paint alarmP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint hintP = new Paint(Paint.ANTI_ALIAS_FLAG);
 
               private final Runnable ticker = new Runnable() {
                   @Override public void run() {
@@ -632,6 +758,44 @@ jobs:
                   batP.setColor(0xFF9A9A9A);
                   batP.setTextAlign(Paint.Align.LEFT);
                   batIcon.setColor(0xFF8A8A8A);
+
+                  alarmP.setTypeface(medium);
+                  alarmP.setColor(0xFF9A9A9A);
+                  alarmP.setTextAlign(Paint.Align.CENTER);
+                  alarmP.setLetterSpacing(0.2f);
+
+                  hintP.setTypeface(regular);
+                  hintP.setColor(0xFF8A8A8A);
+                  hintP.setTextAlign(Paint.Align.CENTER);
+                  hintP.setLetterSpacing(0.05f);
+              }
+
+              /** Lock screen mode shows the "swipe up" hint. */
+              public void setLockMode(boolean v) { lockMode = v; invalidate(); }
+              public void setShowAlarm(boolean v) { showAlarm = v; lastBatteryMin = -1; invalidate(); }
+
+              private void readAlarm() {
+                  alarmText = null;
+                  if (!showAlarm) return;
+                  try {
+                      AlarmManager am = (AlarmManager) getContext().getSystemService(Context.ALARM_SERVICE);
+                      AlarmManager.AlarmClockInfo info = am == null ? null : am.getNextAlarmClock();
+                      if (info == null) return;
+                      long t = info.getTriggerTime();
+                      long now = System.currentTimeMillis();
+                      if (t < now || t - now > 24L * 3600_000L) return;   // only alarms in the next 24 hours
+                      Calendar a = Calendar.getInstance();
+                      a.setTimeInMillis(t);
+                      int ah = a.get(Calendar.HOUR_OF_DAY), am2 = a.get(Calendar.MINUTE);
+                      if (use24h) {
+                          alarmText = "ALARM  " + pad(ah) + ":" + pad(am2);
+                      } else {
+                          int h12 = ah % 12 == 0 ? 12 : ah % 12;
+                          alarmText = "ALARM  " + h12 + ":" + pad(am2) + (ah < 12 ? " AM" : " PM");
+                      }
+                  } catch (Exception ignored) {
+                      alarmText = null;
+                  }
               }
 
               public void setUse24h(boolean v) { use24h = v; invalidate(); }
@@ -723,6 +887,7 @@ jobs:
                   if (m != lastBatteryMin) {
                       lastBatteryMin = m;
                       readBattery();
+                      readAlarm();
                   }
 
                   c.save();
@@ -771,6 +936,10 @@ jobs:
                           + cal.get(Calendar.YEAR), dx, cy - 36f * s + centerOffset(dateP), dateP);
                   dayP.setTextSize(36f * s);
                   c.drawText(DAYS[cal.get(Calendar.DAY_OF_WEEK) - 1], dx, cy + 34f * s + centerOffset(dayP), dayP);
+                  if (alarmText != null) {
+                      alarmP.setTextSize(26f * s);
+                      c.drawText(alarmText, dx, cy + 100f * s + centerOffset(alarmP), alarmP);
+                  }
 
                   // 7. battery
                   if (batteryPct >= 0) {
@@ -797,6 +966,22 @@ jobs:
                   }
 
                   c.restore();
+
+                  // 8. unlock hint (lock screen mode only; drawn without the drift so it stays put)
+                  if (lockMode) {
+                      float bs = Math.max(s, 0.55f);
+                      float hy = H * 0.93f;
+                      hintP.setTextSize(30f * bs);
+                      hintP.setStyle(Paint.Style.FILL);
+                      c.drawText("Swipe up to unlock", W / 2f, hy + centerOffset(hintP), hintP);
+                      hintP.setStyle(Paint.Style.STROKE);
+                      hintP.setStrokeWidth(3f * bs);
+                      hintP.setStrokeCap(Paint.Cap.ROUND);
+                      float ay = hy - 48f * bs;
+                      c.drawLine(W / 2f - 18f * bs, ay + 8f * bs, W / 2f, ay - 8f * bs, hintP);
+                      c.drawLine(W / 2f, ay - 8f * bs, W / 2f + 18f * bs, ay + 8f * bs, hintP);
+                      hintP.setStyle(Paint.Style.FILL);
+                  }
               }
           }
           DIALAOD_EOF
@@ -885,11 +1070,15 @@ jobs:
                       if (on) AodService.start(this); else AodService.stop(this);
                   });
                   action("Preview the clock", v -> startActivity(new Intent(this, AodActivity.class)));
-                  root.addView(text("On the clock: double-tap to go to the lock screen. Unlocking closes it too.", 13, 0xFF8A8A8A));
+                  toggle("Lock screen mode", Prefs.lockMode(this), (b, on) -> Prefs.setLockMode(this, on));
+                  root.addView(text("Lock screen mode: tap the dim clock or press power to wake it to full brightness. "
+                          + "Swipe up or use your fingerprint to unlock. It dims again after a few seconds.\n"
+                          + "With it off: double-tap the clock to go to Samsung's lock screen.", 13, 0xFF8A8A8A));
 
                   section("Options");
                   toggle("24-hour time", Prefs.use24h(this), (b, on) -> Prefs.setUse24h(this, on));
                   toggle("Smooth seconds dial (uses a bit more battery)", Prefs.smooth(this), (b, on) -> Prefs.setSmooth(this, on));
+                  toggle("Show next alarm", Prefs.showAlarm(this), (b, on) -> Prefs.setShowAlarm(this, on));
                   toggle("Only while charging", Prefs.onlyCharging(this), (b, on) -> Prefs.setOnlyCharging(this, on));
 
                   final TextView brightLabel = text("", 15, Color.WHITE);
@@ -1065,6 +1254,14 @@ jobs:
               static int autoOffHours(Context c) { return sp(c).getInt("auto_off_hours", 0); }
               static void setAutoOffHours(Context c, int v) { sp(c).edit().putInt("auto_off_hours", v).apply(); }
 
+              /** Lock screen mode: tap or power button wakes the clock to full brightness. */
+              static boolean lockMode(Context c) { return sp(c).getBoolean("lock_mode", true); }
+              static void setLockMode(Context c, boolean v) { sp(c).edit().putBoolean("lock_mode", v).apply(); }
+
+              /** Show the next alarm under the date. */
+              static boolean showAlarm(Context c) { return sp(c).getBoolean("show_alarm", true); }
+              static void setShowAlarm(Context c, boolean v) { sp(c).edit().putBoolean("show_alarm", v).apply(); }
+
               /** Set after auto-off; cleared when the phone is unlocked. */
               static boolean sleeping(Context c) { return sp(c).getBoolean("sleeping", false); }
               static void setSleeping(Context c, boolean v) { sp(c).edit().putBoolean("sleeping", v).apply(); }
@@ -1131,7 +1328,6 @@ jobs:
           rootProject.name = "DialAOD"
           include ':app'
           DIALAOD_EOF
-
       - name: Signing key (made once and saved, so updates install over the old app)
         run: |
           if [ ! -f keystore/debug.keystore ]; then
